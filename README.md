@@ -1,5 +1,23 @@
 # Plane MCP Server
 
+## Rodium
+
+This fork of [makeplane/plane-mcp-server](https://github.com/makeplane/plane-mcp-server) lets an agent manage working time spent in each state:
+
+- `project update` accepts `state_time_tracking`, `state_time_start`, `state_time_end` and `state_time_days`. Only a project admin, or a workspace admin who is a member of the project, can change them.
+- `workitem_activity state_durations` reads the cumulative working time for each state a work item has left.
+- `workitem_subscriber` lists, adds and removes who follows a work item, and lists or clears a user's subscriptions in the workspace. An explicit unsubscribe is kept: a later assignment does not subscribe them again. Mentions still notify.
+
+It depends on the Rodium fork of `plane-sdk` (`rodium-agency/plane-python-sdk`), pinned to a commit SHA in `pyproject.toml`, not on the package published to PyPI. To take a newer SDK, move that SHA and run `uv lock`.
+
+Upstream changes are not applied automatically. To resynchronize:
+
+```bash
+git remote add upstream https://github.com/makeplane/plane-mcp-server.git
+git fetch upstream
+git rebase upstream/main
+```
+
 A [Model Context Protocol](https://modelcontextprotocol.io) server for
 [Plane](https://plane.so). Gives an AI agent tools to read and manage projects,
 work items, cycles, modules, releases, customers and more.
@@ -7,7 +25,7 @@ work items, cycles, modules, releases, customers and more.
 Built on [FastMCP](https://github.com/jlowin/fastmcp) and the official
 [`plane-sdk`](https://pypi.org/project/plane-sdk/).
 
-- **30 tools**, one per Plane resource, covering 207 operations
+- **31 tools**, one per Plane resource, covering 221 operations
 - **Local or remote** — stdio, streamable HTTP, SSE
 - **OAuth or API key** authentication
 
@@ -98,7 +116,7 @@ HTTP transport instead.
 
 ## Tools
 
-The server advertises 30 tools, one per resource. Each takes an `action`
+The server advertises 31 tools, one per resource. Each takes an `action`
 parameter that selects the operation:
 
 ```python
