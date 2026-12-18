@@ -78,6 +78,8 @@ Every result reaches the agent as one compact JSON text block (`CompactResults` 
 
 Work item lists — `workitem list`/`list_archived`, `cycle list_workitems`, `module list_workitems` — return `id,sequence_id,name,state,priority,assignees,labels,project,parent` unless `fields` names others; `fields="*"` returns every field. `retrieve` is never narrowed: it is how a caller reads a description.
 
+`workitem_attachment read` returns an image as an image block and text as text. A PDF returns its name, size and page count; `pages` (`"3"`, `"2-4"`, at most 5) renders those pages as numbered PNG image blocks, and `include_text=true` adds each page's text layer. Rendering is offline and in memory, in a child process killed after 25 s that does not inherit the server's credentials (`plane_mcp/pdf_preview.py`, pypdfium2): no temporary file, no form or JavaScript environment, no request issued from the document, and size, resolution, page count and time are capped there. Every call lists the attachment and signs a fresh URL through the Plane API with the caller's client, so access is the API's to grant or refuse. Fetch errors never repeat the presigned URL, and PDF errors do not repeat the file name.
+
 ## Retired tool names
 
 Before consolidation this server exposed 177 tools, one per API operation. **169 still resolve**, unadvertised — so they cost nothing in the listing, but a saved prompt calling `create_work_item` keeps working, including the parameter names it shipped with (`work_item_id`, not `workitem_id`). Every resolution is logged, so the remaining callers are an observation rather than a guess.

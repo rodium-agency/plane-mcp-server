@@ -102,7 +102,7 @@ def test_read_returns_text_for_a_text_file(attachment_tool):
 
 def test_read_refuses_an_unsupported_type_and_points_at_download_url(attachment_tool):
     tool, _, stub = attachment_tool
-    stub("spec.pdf", "application/pdf")
+    stub("spec.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
     with pytest.raises(ValueError, match="download_url"):
         tool(action="read", project_id=PROJECT, workitem_id=WORK_ITEM, attachment_id=ATTACHMENT)
