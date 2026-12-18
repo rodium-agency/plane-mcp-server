@@ -1,12 +1,19 @@
 """Files attached to a work item.
 
-`read` returns an image or text inline for the model; `download_url` returns a
-presigned link for everything else. The return union must stay intact -- the
-image channel is lost if this ever collapses to a string.
+`read` returns an image or text inline for the model, and previews a PDF: its
+name, size and page count by default, a few pages as numbered images (plus their
+text) on request. `download_url` returns a presigned link for everything else.
+The return union must stay intact -- the image channel is lost if this ever
+collapses to a string.
+
+Every `read` goes back to the Plane API with the caller's own client -- metadata,
+then a fresh presigned URL -- so a caller who lost access gets the API's refusal.
+Nothing is cached between calls.
 """
 
 from __future__ import annotations
 
+import json
 import mimetypes
 import os
 from typing import Any, Literal
@@ -28,6 +35,14 @@ from plane_mcp.attachments import (
     fetch_validated_get,
 )
 from plane_mcp.client import get_plane_client_context
+from plane_mcp.pdf_preview import (
+    PDF_MAX_PAGES_PER_CALL,
+    PDF_READ_LIMIT,
+    PdfPreviewError,
+    page_count,
+    parse_pages,
+    render,
+)
 from plane_mcp.toolkit import Action, build_annotations, build_description, missing, needs
 
 NAME = "workitem_attachment"
@@ -38,7 +53,9 @@ ACTIONS = (
     Action(
         "read",
         ("project_id", "workitem_id", "attachment_id"),
-        note="returns images and text inline; use download_url for anything else",
+        ("pages", "include_text"),
+        note="returns images and text inline; a PDF returns name, size and page_count, and pages renders "
+        "a page or short range as numbered images; use download_url for anything else",
         read=True,
     ),
     Action("download_url", ("project_id", "workitem_id", "attachment_id"), read=True),
@@ -47,11 +64,16 @@ ACTIONS = (
 )
 
 FOOTER = (
-    f"read supports PNG/JPEG/GIF/WEBP up to {IMAGE_READ_LIMIT // 1024 // 1024} MB and "
-    f"TXT/MD/CSV/HTML/XML/YAML/JSON up to {TEXT_READ_LIMIT // 1024 // 1024} MB. "
+    f"read supports PNG/JPEG/GIF/WEBP up to {IMAGE_READ_LIMIT // 1024 // 1024} MB, "
+    f"TXT/MD/CSV/HTML/XML/YAML/JSON up to {TEXT_READ_LIMIT // 1024 // 1024} MB "
+    f"and PDF up to {PDF_READ_LIMIT // 1024 // 1024} MB. For a PDF, pages is a 1-based page or range such as "
+    f"'3' or '2-4', at most {PDF_MAX_PAGES_PER_CALL} pages per call; include_text=true adds each rendered "
+    "page's text layer. "
     "Get attachment_id from the list action. upload_from_url fetches the file server-side, so "
     "the URL must be reachable without authentication and must not resolve to a private address."
 )
+
+PDF_TYPE = "application/pdf"
 
 LEGACY = {
     "list_work_item_attachments": "list",
@@ -88,7 +110,15 @@ def _download_url(client, workspace_slug: str, project_id: str, workitem_id: str
         raise ValueError(f"Failed to get download URL: HTTP {exc.status_code} - {exc.response}") from exc
 
 
-def _read(client, workspace_slug: str, project_id: str, workitem_id: str, attachment_id: str):
+def _read(
+    client,
+    workspace_slug: str,
+    project_id: str,
+    workitem_id: str,
+    attachment_id: str,
+    pages: str = "",
+    include_text: bool = False,
+):
     attachment = _find(client, workspace_slug, project_id, workitem_id, attachment_id)
     attrs = attachment.attributes or {}
     name = attrs.get("name") or attachment_id
@@ -96,13 +126,18 @@ def _read(client, workspace_slug: str, project_id: str, workitem_id: str, attach
     if not content_type or content_type == "application/octet-stream":
         content_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
 
+    if content_type == PDF_TYPE:
+        return _read_pdf(client, workspace_slug, project_id, workitem_id, attachment_id, name, pages, include_text)
+    if pages or include_text:
+        raise ValueError(f"pages and include_text apply only to PDF attachments; {name!r} is {content_type!r}.")
+
     is_image = content_type in READABLE_IMAGE_TYPES
     is_text = content_type in READABLE_TEXT_TYPES
     if not is_image and not is_text:
         raise ValueError(
             f"Unsupported content type {content_type!r} for file {name!r}. Supported: "
-            "PNG/JPEG/GIF/WEBP (images) and TXT/MD/CSV/HTML/XML/YAML/JSON (text). "
-            "For PDFs and Office documents use the download_url action."
+            "PNG/JPEG/GIF/WEBP (images), TXT/MD/CSV/HTML/XML/YAML/JSON (text) and PDF. "
+            "For Office documents and other files use the download_url action."
         )
 
     url = _download_url(client, workspace_slug, project_id, workitem_id, attachment_id)
@@ -123,6 +158,92 @@ def _read(client, workspace_slug: str, project_id: str, workitem_id: str, attach
         # FastMCP Image(format=X) sets the MIME type to "image/X", so strip the prefix.
         return Image(data=payload, format=content_type.removeprefix("image/"))
     return payload.decode("utf-8", errors="replace")
+
+
+def _fetch_pdf(url: str, name: str) -> bytes:
+    """The PDF at a presigned URL, refused as soon as it is known to exceed PDF_READ_LIMIT."""
+    too_large = ValueError(
+        f"{name!r} exceeds the {PDF_READ_LIMIT // 1024 // 1024} MB PDF preview limit. "
+        "Use the download_url action instead."
+    )
+    try:
+        response = requests.get(url, timeout=HTTP_TIMEOUT, stream=True)
+    except requests.RequestException as exc:
+        raise ValueError(f"Failed to fetch attachment content: {exc}") from exc
+    try:
+        response.raise_for_status()
+        declared = response.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > PDF_READ_LIMIT:
+            raise too_large
+        payload = bytearray()
+        for chunk in response.iter_content(chunk_size=256 * 1024):
+            payload += chunk
+            if len(payload) > PDF_READ_LIMIT:
+                raise too_large
+        return bytes(payload)
+    except requests.RequestException as exc:
+        raise ValueError(f"Failed to fetch attachment content: {exc}") from exc
+    finally:
+        response.close()
+
+
+def _read_pdf(
+    client,
+    workspace_slug: str,
+    project_id: str,
+    workitem_id: str,
+    attachment_id: str,
+    name: str,
+    pages: str,
+    include_text: bool,
+):
+    """Summary by default; a few rendered pages only when `pages` names them."""
+    if include_text and not pages:
+        raise ValueError("include_text needs pages: name the page or range whose text you want, e.g. pages='1'.")
+    try:
+        span = parse_pages(pages) if pages else None
+    except PdfPreviewError as exc:
+        raise ValueError(str(exc)) from None
+
+    url = _download_url(client, workspace_slug, project_id, workitem_id, attachment_id)
+    data = _fetch_pdf(url, name)
+    try:
+        if span is None:
+            return {
+                "attachment_id": attachment_id,
+                "name": name,
+                "content_type": PDF_TYPE,
+                "size_bytes": len(data),
+                "page_count": page_count(data),
+                "next": f"pass pages='1' or a range such as '2-4' (at most {PDF_MAX_PAGES_PER_CALL}) to render pages; "
+                "add include_text=true for their text",
+            }
+        preview = render(data, *span, include_text=include_text)
+    except PdfPreviewError as exc:
+        raise ValueError(f"{name!r}: {exc}") from None
+
+    rendered = [p.number for p in preview.pages]
+    summary = {
+        "attachment_id": attachment_id,
+        "name": name,
+        "size_bytes": len(data),
+        "page_count": preview.page_count,
+        "rendered_pages": rendered,
+    }
+    if preview.skipped:
+        summary["not_rendered"] = preview.skipped
+        summary["note"] = "time budget reached; request the remaining pages in another call"
+    blocks: list[Any] = [json.dumps(summary, ensure_ascii=False, separators=(",", ":"))]
+    for page in preview.pages:
+        blocks.append(f"Page {page.number} of {preview.page_count} ({page.width}x{page.height} px):")
+        blocks.append(Image(data=page.png, format="png"))
+        if page.text is not None:
+            if page.text.strip():
+                cut = " [truncated]" if page.text_truncated else ""
+                blocks.append(f"Text of page {page.number}{cut}:\n{page.text}")
+            else:
+                blocks.append(f"Page {page.number} has no text layer (scanned or image-only page).")
+    return blocks
 
 
 def _upload(client, workspace_slug: str, project_id: str, workitem_id: str, url: str, name: str):
@@ -174,7 +295,9 @@ def register(mcp: FastMCP) -> None:
         attachment_id: str = "",
         url: str = "",
         name: str = "",
-    ) -> Image | list[dict[str, Any]] | dict[str, Any] | str | None:
+        pages: str = "",
+        include_text: bool = False,
+    ) -> Image | list[dict[str, Any]] | list[Any] | dict[str, Any] | str | None:
         client, workspace_slug = get_plane_client_context()
 
         if error := needs(action, project_id=project_id, workitem_id=workitem_id):
@@ -195,7 +318,7 @@ def register(mcp: FastMCP) -> None:
             return missing(action, "attachment_id")
 
         if action == "read":
-            return _read(client, workspace_slug, project_id, workitem_id, attachment_id)
+            return _read(client, workspace_slug, project_id, workitem_id, attachment_id, pages, include_text)
 
         if action == "download_url":
             attachment = _find(client, workspace_slug, project_id, workitem_id, attachment_id)

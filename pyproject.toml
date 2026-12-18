@@ -22,12 +22,16 @@ dependencies = [
     # pydocket 0.16.6 (pinned by fastmcp 2.14.4) imports `FakeConnection` from
     # `fakeredis.aioredis`, which was removed in fakeredis 2.35.0.
     "fakeredis[lua]>=2.32.1,<2.35.0",
+    # PDF page preview (workitem_attachment read). Apache-2.0/BSD-3-Clause, bundles PDFium (BSD-3-Clause).
+    "pypdfium2>=5.0,<6",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0.0",
     "responses>=0.25.0",
+    # Builds the password-protected PDF the preview tests refuse. BSD-3-Clause.
+    "pypdf>=5.0",
     "ruff>=0.1.0",
 ]
 
