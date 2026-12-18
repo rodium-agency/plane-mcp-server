@@ -8,7 +8,7 @@ This fork of [makeplane/plane-mcp-server](https://github.com/makeplane/plane-mcp
 - `workitem_activity state_durations` reads the cumulative working time for each state a work item has left.
 - `workitem_subscriber` lists, adds and removes who follows a work item, and lists or clears a user's subscriptions in the workspace. An explicit unsubscribe is kept: a later assignment does not subscribe them again. Mentions still notify.
 
-It depends on the Rodium fork of `plane-sdk` (`rodium-agency/plane-python-sdk`, branch `feat/state-time`), not on the package published to PyPI.
+It depends on the Rodium fork of `plane-sdk` (`rodium-agency/plane-python-sdk`), pinned to a commit SHA in `pyproject.toml`, not on the package published to PyPI. To take a newer SDK, move that SHA and run `uv lock`.
 
 Upstream changes are not applied automatically. To resynchronize:
 
