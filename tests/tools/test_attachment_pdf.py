@@ -294,7 +294,7 @@ def test_the_time_budget_stops_rendering_and_says_which_pages_are_left(pdf_tool,
 def test_a_pdf_over_the_size_limit_is_refused_from_its_declared_length(pdf_tool):
     download = pdf_tool.stub(b"%PDF-1.7", headers={"Content-Length": str(pdf_preview.PDF_READ_LIMIT + 1)})
 
-    with pytest.raises(ValueError, match="exceeds .* PDF preview limit.*download_url"):
+    with pytest.raises(ValueError, match="exceeds the 20 MB preview limit.*download_url"):
         pdf_tool.read()
     assert download.closed
 
@@ -308,9 +308,13 @@ def test_a_pdf_over_the_size_limit_is_refused_while_streaming(pdf_tool, monkeypa
     assert download.closed
 
 
-def test_rendering_opens_no_connection_even_for_a_document_with_links_and_scripts(pdf_tool, monkeypatch):
-    """A link annotation and a JavaScript open action must never reach the network."""
-    pdf_tool.stub(_pdf([{"text": ["Click"], "link": "https://tracker.example.com/pixel"}], open_action_js=True))
+def test_rendering_opens_no_connection_even_for_a_document_with_links_and_scripts(monkeypatch):
+    """A link annotation and a JavaScript open action must never reach the network.
+
+    The renderer runs in a child process; its body (`work`) runs here so the
+    socket layer can be blocked around it.
+    """
+    data = _pdf([{"text": ["Click"], "link": "https://tracker.example.com/pixel"}], open_action_js=True)
 
     def no_network(*args, **kwargs):
         raise AssertionError("the document triggered a network call")
@@ -319,10 +323,90 @@ def test_rendering_opens_no_connection_even_for_a_document_with_links_and_script
     monkeypatch.setattr(socket, "create_connection", no_network)
     monkeypatch.setattr(socket.socket, "connect", no_network)
 
-    blocks = pdf_tool.read(pages="1", include_text=True)
+    reply = pdf_preview.work({"op": "render", "start": 1, "end": 1, "include_text": True, "budget": 10}, data)
+
+    assert reply["pages"][0]["text"].startswith("Click")
+
+
+def test_the_only_fetch_is_the_presigned_url_from_the_api(pdf_tool):
+    pdf_tool.stub(_pdf([{"text": ["Click"], "link": "https://tracker.example.com/pixel"}], open_action_js=True))
+
+    blocks = pdf_tool.read(pages="1")
 
     assert isinstance(blocks[2], Image)
-    assert pdf_tool.fetched == [DOWNLOAD], "the only fetch is the presigned URL the Plane API returned"
+    assert pdf_tool.fetched == [DOWNLOAD]
+
+
+def test_a_render_that_runs_too_long_is_killed_with_a_way_forward(pdf_tool, monkeypatch):
+    monkeypatch.setattr(pdf_preview, "PDF_RENDER_TIMEOUT_SECONDS", 0.001)
+    pdf_tool.stub(_guide())
+
+    with pytest.raises(ValueError, match="took longer than .* stopped.*download_url"):
+        pdf_tool.read(pages="1")
+
+
+def test_a_crashed_renderer_is_reported_not_swallowed(pdf_tool, monkeypatch):
+    monkeypatch.setattr(
+        pdf_preview.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=-11, stdout=b"", stderr=b"")
+    )
+    pdf_tool.stub(_guide())
+
+    with pytest.raises(ValueError, match="renderer failed.*download_url"):
+        pdf_tool.read()
+
+
+def test_the_renderer_does_not_inherit_the_server_credentials(pdf_tool, monkeypatch):
+    monkeypatch.setenv("PLANE_API_KEY", "plane_api_secret_value")
+    real_run = pdf_preview.subprocess.run
+    seen = {}
+
+    def run(*args, **kwargs):
+        seen.update(kwargs["env"])
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(pdf_preview.subprocess, "run", run)
+    pdf_tool.stub(_guide())
+
+    assert pdf_tool.read()["page_count"] == 4
+    assert "PLANE_API_KEY" not in seen
+    assert "plane_api_secret_value" not in seen.values()
+
+
+@pytest.mark.parametrize("pages", ["", "1"])
+def test_a_storage_error_never_repeats_the_presigned_url(pdf_tool, monkeypatch, pages):
+    import requests
+
+    signed = DOWNLOAD + "?X-Amz-Signature=deadbeef"
+    pdf_tool.spy.returns["work_items.attachments.get_download_url"] = signed
+    pdf_tool.stub(_guide())
+    failing = SimpleNamespace(status_code=503)
+
+    def get(url, **kwargs):
+        raise requests.HTTPError(f"503 Server Error: Service Unavailable for url: {url}", response=failing)
+
+    monkeypatch.setattr(module.requests, "get", get)
+
+    with pytest.raises(ValueError) as caught:
+        pdf_tool.read(pages=pages)
+    assert "HTTP 503" in str(caught.value)
+    assert "Signature" not in str(caught.value) and "files.example.com" not in str(caught.value)
+    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+
+
+def test_an_image_fetch_error_never_repeats_the_presigned_url_either(pdf_tool, monkeypatch):
+    import requests
+
+    pdf_tool.spy.returns["work_items.attachments.get_download_url"] = DOWNLOAD + "?X-Amz-Signature=deadbeef"
+    pdf_tool.stub(b"", name="diagram.png", content_type="image/png")
+
+    def get(url, **kwargs):
+        raise requests.ConnectionError(f"Max retries exceeded with url: {url}")
+
+    monkeypatch.setattr(module.requests, "get", get)
+
+    with pytest.raises(ValueError, match="ConnectionError") as caught:
+        pdf_tool.read()
+    assert "Signature" not in str(caught.value)
 
 
 def test_no_document_content_reaches_the_logs(pdf_tool, caplog):
@@ -359,11 +443,12 @@ def test_a_password_protected_pdf_is_refused_with_a_way_forward(pdf_tool):
         pdf_tool.read()
 
 
-def test_an_invalid_pdf_is_refused(pdf_tool):
-    pdf_tool.stub(b"%PDF-1.7\nthis is not a pdf at all")
+def test_an_invalid_pdf_is_refused_without_repeating_its_name(pdf_tool):
+    pdf_tool.stub(b"%PDF-1.7\nthis is not a pdf at all", name="client-contract.pdf")
 
-    with pytest.raises(ValueError, match="not a valid PDF"):
+    with pytest.raises(ValueError, match="not a valid PDF") as caught:
         pdf_tool.read()
+    assert "client-contract" not in str(caught.value)
 
 
 def test_include_text_alone_asks_for_pages(pdf_tool):

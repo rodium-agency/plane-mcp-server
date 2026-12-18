@@ -2,9 +2,14 @@
 
 `workitem_attachment read` hands the bytes of a PDF here once the Plane API has
 authorised the caller and the payload has been fetched under `PDF_READ_LIMIT`.
-Everything happens in memory -- PDFium reads from a byte buffer, pages are
-encoded to PNG with the standard library -- so no temporary file is ever
-written and there is nothing left to clean up.
+
+The work runs in a short-lived child process (`python -I -m plane_mcp.pdf_preview`)
+that is killed after `PDF_RENDER_TIMEOUT_SECONDS`, so opening or drawing a hostile
+page cannot hold the server, and a PDFium crash cannot take it down. The child
+gets the PDF on stdin and an environment without the server's credentials, and
+answers on stdout. Everything happens in memory -- PDFium reads from a byte
+buffer, pages are encoded to PNG with the standard library -- so no temporary
+file is ever written and there is nothing left to clean up.
 
 PDFium is used without its form environment: no JavaScript, no XFA, no
 annotation actions, and it never resolves a link or a remote resource named
@@ -15,8 +20,12 @@ Library: pypdfium2 (Apache-2.0 / BSD-3-Clause, PDFium BSD-3-Clause).
 
 from __future__ import annotations
 
+import base64
+import json
+import os
 import struct
-import threading
+import subprocess
+import sys
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -29,11 +38,12 @@ PDF_READ_LIMIT = 20 * 1024 * 1024  # bytes fetched per PDF
 PDF_MAX_PAGES_PER_CALL = 5  # pages rendered by one call
 PDF_RENDER_DPI = 110  # target resolution of a rendered page
 PDF_MAX_SIDE_PX = 1600  # neither side of a rendered page exceeds this
-PDF_RENDER_BUDGET_SECONDS = 20.0  # no new page is started past this
+PDF_RENDER_BUDGET_SECONDS = 15.0  # no new page is started past this; pages done so far are returned
+PDF_RENDER_TIMEOUT_SECONDS = 25.0  # the child process is killed past this, whatever it is doing
 PDF_TEXT_LIMIT = 20_000  # characters of extracted text per page
 
-# PDFium is not thread-safe; FastMCP runs sync tools on worker threads.
-_PDFIUM_LOCK = threading.Lock()
+# Only what an interpreter needs: the server's credentials stay in the server.
+_CHILD_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "TMPDIR")
 
 
 class PdfPreviewError(ValueError):
@@ -91,38 +101,116 @@ def _open(data: bytes) -> pdfium.PdfDocument:
         raise PdfPreviewError("The file is not a valid PDF or is damaged, and cannot be previewed.") from None
 
 
+# ── In the parent: one child process per call ─────────────────────────────────
+
+
 def page_count(data: bytes) -> int:
-    with _PDFIUM_LOCK:
-        doc = _open(data)
-        try:
-            return len(doc)
-        finally:
-            doc.close()
+    return _run_child({"op": "count"}, data)["page_count"]
 
 
 def render(data: bytes, start: int, end: int, *, include_text: bool = False) -> PdfPreview:
     """Render pages start..end (1-based, inclusive) of `data`."""
-    deadline = time.monotonic() + PDF_RENDER_BUDGET_SECONDS
-    with _PDFIUM_LOCK:
+    reply = _run_child(
+        {
+            "op": "render",
+            "start": start,
+            "end": end,
+            "include_text": include_text,
+            "budget": PDF_RENDER_BUDGET_SECONDS,
+        },
+        data,
+    )
+    pages = [
+        RenderedPage(
+            number=p["number"],
+            png=base64.b64decode(p["png"]),
+            width=p["width"],
+            height=p["height"],
+            text=p["text"],
+            text_truncated=p["text_truncated"],
+        )
+        for p in reply["pages"]
+    ]
+    return PdfPreview(page_count=reply["page_count"], pages=pages, skipped=reply["skipped"])
+
+
+def _run_child(request: dict, data: bytes) -> dict:
+    header = json.dumps(request).encode() + b"\n"
+    env = {key: os.environ[key] for key in _CHILD_ENV_KEYS if key in os.environ}
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-I", "-m", "plane_mcp.pdf_preview"],
+            input=header + data,
+            capture_output=True,  # the child's stderr is dropped, never logged: it may describe the document
+            timeout=PDF_RENDER_TIMEOUT_SECONDS,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise PdfPreviewError(
+            f"Rendering took longer than {PDF_RENDER_TIMEOUT_SECONDS:.0f} s and was stopped. "
+            "Request fewer pages, or use the download_url action."
+        ) from None
+    try:
+        reply = json.loads(completed.stdout)
+    except ValueError:
+        reply = None
+    if completed.returncode != 0 or not isinstance(reply, dict):
+        raise PdfPreviewError("The PDF could not be rendered (the renderer failed). Use the download_url action.")
+    if "error" in reply:
+        raise PdfPreviewError(reply["error"])
+    return reply
+
+
+# ── In the child ──────────────────────────────────────────────────────────────
+
+
+def work(request: dict, data: bytes) -> dict:
+    """Serve one request; PdfPreviewError becomes {"error": message}."""
+    try:
         doc = _open(data)
-        try:
-            count = len(doc)
-            if count == 0:
-                raise PdfPreviewError("The PDF has no pages.")
-            if start > count or end > count:
-                raise PdfPreviewError(
-                    f"Page {end if start <= count else start} is out of range: the PDF has {count} page"
-                    f"{'s' if count != 1 else ''} (1-{count})."
-                )
-            preview = PdfPreview(page_count=count)
-            for number in range(start, end + 1):
-                if preview.pages and time.monotonic() > deadline:
-                    preview.skipped = list(range(number, end + 1))
-                    break
-                preview.pages.append(_render_page(doc, number, include_text))
-            return preview
-        finally:
-            doc.close()
+    except PdfPreviewError as exc:
+        return {"error": str(exc)}
+    try:
+        count = len(doc)
+        if request["op"] == "count":
+            return {"page_count": count}
+        start, end = request["start"], request["end"]
+        if count == 0:
+            return {"error": "The PDF has no pages."}
+        if start > count or end > count:
+            return {
+                "error": f"Page {end if start <= count else start} is out of range: the PDF has {count} page"
+                f"{'s' if count != 1 else ''} (1-{count})."
+            }
+        deadline = time.monotonic() + float(request["budget"])
+        pages, skipped = [], []
+        for number in range(start, end + 1):
+            if pages and time.monotonic() > deadline:
+                skipped = list(range(number, end + 1))
+                break
+            page = _render_page(doc, number, bool(request["include_text"]))
+            pages.append(
+                {
+                    "number": page.number,
+                    "png": base64.b64encode(page.png).decode("ascii"),
+                    "width": page.width,
+                    "height": page.height,
+                    "text": page.text,
+                    "text_truncated": page.text_truncated,
+                }
+            )
+        return {"page_count": count, "pages": pages, "skipped": skipped}
+    finally:
+        doc.close()
+
+
+def main() -> None:
+    stream = sys.stdin.buffer
+    request = json.loads(stream.readline())
+    reply = work(request, stream.read())
+    sys.stdout.write(json.dumps(reply))
+    sys.stdout.flush()
 
 
 def _render_page(doc: pdfium.PdfDocument, number: int, include_text: bool) -> RenderedPage:
@@ -169,3 +257,7 @@ def _encode_png(bitmap: pdfium.PdfBitmap) -> bytes:
 
     header = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+
+
+if __name__ == "__main__":
+    main()

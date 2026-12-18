@@ -129,7 +129,7 @@ def _read(
     if content_type == PDF_TYPE:
         return _read_pdf(client, workspace_slug, project_id, workitem_id, attachment_id, name, pages, include_text)
     if pages or include_text:
-        raise ValueError(f"pages and include_text apply only to PDF attachments; {name!r} is {content_type!r}.")
+        raise ValueError(f"pages and include_text apply only to PDF attachments; this one is {content_type!r}.")
 
     is_image = content_type in READABLE_IMAGE_TYPES
     is_text = content_type in READABLE_TEXT_TYPES
@@ -145,7 +145,7 @@ def _read(
         response = requests.get(url, timeout=HTTP_TIMEOUT)
         response.raise_for_status()
     except requests.RequestException as exc:
-        raise ValueError(f"Failed to fetch attachment content: {exc}") from exc
+        raise _fetch_failure(exc) from None
 
     payload = response.content
     limit = IMAGE_READ_LIMIT if is_image else TEXT_READ_LIMIT
@@ -160,16 +160,23 @@ def _read(
     return payload.decode("utf-8", errors="replace")
 
 
-def _fetch_pdf(url: str, name: str) -> bytes:
+def _fetch_failure(exc: requests.RequestException) -> ValueError:
+    """A fetch error that never repeats the presigned URL: requests puts it in its messages,
+    and a tool error reaches both the caller and the server logs."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    detail = f"HTTP {status}" if status else type(exc).__name__
+    return ValueError(f"Failed to fetch attachment content: {detail}")
+
+
+def _fetch_pdf(url: str) -> bytes:
     """The PDF at a presigned URL, refused as soon as it is known to exceed PDF_READ_LIMIT."""
     too_large = ValueError(
-        f"{name!r} exceeds the {PDF_READ_LIMIT // 1024 // 1024} MB PDF preview limit. "
-        "Use the download_url action instead."
+        f"The PDF exceeds the {PDF_READ_LIMIT // 1024 // 1024} MB preview limit. Use the download_url action instead."
     )
     try:
         response = requests.get(url, timeout=HTTP_TIMEOUT, stream=True)
     except requests.RequestException as exc:
-        raise ValueError(f"Failed to fetch attachment content: {exc}") from exc
+        raise _fetch_failure(exc) from None
     try:
         response.raise_for_status()
         declared = response.headers.get("Content-Length")
@@ -182,7 +189,7 @@ def _fetch_pdf(url: str, name: str) -> bytes:
                 raise too_large
         return bytes(payload)
     except requests.RequestException as exc:
-        raise ValueError(f"Failed to fetch attachment content: {exc}") from exc
+        raise _fetch_failure(exc) from None
     finally:
         response.close()
 
@@ -206,7 +213,7 @@ def _read_pdf(
         raise ValueError(str(exc)) from None
 
     url = _download_url(client, workspace_slug, project_id, workitem_id, attachment_id)
-    data = _fetch_pdf(url, name)
+    data = _fetch_pdf(url)
     try:
         if span is None:
             return {
@@ -220,7 +227,7 @@ def _read_pdf(
             }
         preview = render(data, *span, include_text=include_text)
     except PdfPreviewError as exc:
-        raise ValueError(f"{name!r}: {exc}") from None
+        raise ValueError(str(exc)) from None
 
     rendered = [p.number for p in preview.pages]
     summary = {
